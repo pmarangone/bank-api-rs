@@ -1,0 +1,4 @@
+CREATE TABLE accounts (
+    id VARCHAR PRIMARY KEY,
+    balance NUMERIC NOT NULL DEFAULT 0
+);
