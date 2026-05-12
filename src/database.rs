@@ -1,74 +1,125 @@
-use anyhow::{anyhow, Error, Result};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use anyhow::{anyhow, Result};
+use bigdecimal::{BigDecimal, Zero};
+use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
+pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
+use diesel::prelude::*;
+use diesel::r2d2::{self, ConnectionManager};
 
-#[derive(Clone)]
-pub struct MockDB {
-    pub balances: Arc<Mutex<HashMap<String, f32>>>,
+type DbPool = r2d2::Pool<ConnectionManager<PgConnection>>;
+
+pub struct PostgresDB {
+    pool: DbPool,
 }
 
-impl MockDB {
-    pub async fn reset(&mut self) {
-        self.balances.lock().await.clear();
-    }
-    pub async fn contains_key(&self, key: &str) -> bool {
-        self.balances.lock().await.contains_key(key)
-    }
-
-    pub async fn balance(&self, origin: &str) -> Result<f32, Error> {
-        match self.contains_key(origin).await {
-            true => Ok(*self.balances.lock().await.get(origin).unwrap()),
-            false => Err(anyhow!("does not contain key")),
-        }
+impl PostgresDB {
+    pub fn new(database_url: &str) -> Self {
+        let manager = ConnectionManager::<PgConnection>::new(database_url);
+        let pool = r2d2::Pool::builder()
+            .build(manager)
+            .expect("Failed to create pool.");
+        
+        let db = PostgresDB { pool };
+        db.run_migrations();
+        db
     }
 
-    pub async fn deposit(&mut self, destination: &str, amount: f32) -> f32 {
-        println!("{:#?}", self.balance(destination).await);
-        self.balances
-            .lock()
-            .await
-            .entry(destination.to_owned())
-            .and_modify(|current| *current += amount)
-            .or_insert(amount);
-
-        println!("{:#?}", self.balance(destination).await);
-        self.balance(destination).await.unwrap()
+    fn run_migrations(&self) {
+        let mut conn = self.pool.get().expect("Failed to get connection for migrations");
+        conn.run_pending_migrations(MIGRATIONS)
+            .expect("Failed to run migrations");
     }
 
-    pub async fn withdraw(&mut self, origin: &str, amount: f32) -> Result<f32, Error> {
-        println!("{:#?}", self.balance(origin).await);
-        match self.balance(origin).await {
-            Ok(x) if x < amount => Err(anyhow!("amount is greater than current balance")),
-            Ok(_) => {
-                self.balances
-                    .lock()
-                    .await
-                    .entry(origin.to_owned())
-                    .and_modify(|current| *current -= amount);
-                println!("{:#?}", self.balance(origin).await);
-                Ok(self.balance(origin).await.unwrap())
+    pub fn reset(&self) -> Result<()> {
+        use crate::schema::accounts::dsl::*;
+        let mut conn = self.pool.get()?;
+        diesel::delete(accounts).execute(&mut conn)?;
+        Ok(())
+    }
+
+    pub fn balance(&self, account_id: &str) -> Result<BigDecimal> {
+        use crate::schema::accounts::dsl::*;
+        let mut conn = self.pool.get()?;
+        
+        let account_balance = accounts
+            .filter(id.eq(account_id))
+            .select(balance)
+            .first::<BigDecimal>(&mut conn)
+            .optional()?
+            .ok_or_else(|| anyhow!("Account not found"))?;
+
+        Ok(account_balance)
+    }
+
+    pub fn deposit(&self, account_id: &str, amount: BigDecimal) -> Result<BigDecimal> {
+        use crate::schema::accounts::dsl::*;
+        let mut conn = self.pool.get()?;
+
+        let new_balance = diesel::insert_into(accounts)
+            .values((id.eq(account_id), balance.eq(&amount)))
+            .on_conflict(id)
+            .do_update()
+            .set(balance.eq(balance + amount))
+            .returning(balance)
+            .get_result::<BigDecimal>(&mut conn)?;
+
+        Ok(new_balance)
+    }
+
+    pub fn withdraw(&self, account_id: &str, amount: BigDecimal) -> Result<BigDecimal> {
+        use crate::schema::accounts::dsl::*;
+        let mut conn = self.pool.get()?;
+
+        conn.transaction::<BigDecimal, diesel::result::Error, _>(|conn| {
+            let current = accounts
+                .filter(id.eq(account_id))
+                .select(balance)
+                .first::<BigDecimal>(conn)
+                .optional()?
+                .ok_or(diesel::result::Error::NotFound)?;
+
+            if current < amount {
+                return Err(diesel::result::Error::RollbackTransaction);
             }
-            Err(err) => Err(err),
-        }
+
+            let new_balance = diesel::update(accounts.find(account_id))
+                .set(balance.eq(balance - amount))
+                .returning(balance)
+                .get_result::<BigDecimal>(conn)?;
+
+            Ok(new_balance)
+        }).map_err(|e| anyhow!("Withdrawal failed: {:?}", e))
     }
 
-    pub async fn transfer(
-        &mut self,
-        origin: &str,
-        destination: &str,
-        amount: f32,
-    ) -> Result<bool, Error> {
-        match self.balance(origin).await {
-            Ok(x) if x < amount => Err(anyhow!("amount is greater than current balance")),
-            Ok(_) => {
-                let _ = self.withdraw(origin, amount).await;
-                let _ = self.deposit(destination, amount).await;
-                Ok(true)
+    pub fn transfer(&self, origin: &str, destination: &str, amount: BigDecimal) -> Result<()> {
+        use crate::schema::accounts::dsl::*;
+        let mut conn = self.pool.get()?;
+
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            // Withdraw
+            let current_origin = accounts
+                .filter(id.eq(origin))
+                .select(balance)
+                .first::<BigDecimal>(conn)
+                .optional()?
+                .ok_or(diesel::result::Error::NotFound)?;
+
+            if current_origin < amount {
+                return Err(diesel::result::Error::RollbackTransaction);
             }
-            Err(err) => Err(err),
-        }
+
+            diesel::update(accounts.find(origin))
+                .set(balance.eq(balance - &amount))
+                .execute(conn)?;
+
+            // Deposit
+            diesel::insert_into(accounts)
+                .values((id.eq(destination), balance.eq(&amount)))
+                .on_conflict(id)
+                .do_update()
+                .set(balance.eq(balance + &amount))
+                .execute(conn)?;
+
+            Ok(())
+        }).map_err(|e| anyhow!("Transfer failed: {:?}", e))
     }
 }
-
-// self.balance(destination).unwrap()
