@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
-use crate::database::MockDB;
+use crate::database::PostgresDB;
 use crate::error_handling::{empty_string_as_none, AppError, CustomResponse};
 use crate::responses::Response;
 
@@ -14,12 +14,12 @@ pub struct BalanceQuery {
 }
 
 pub async fn balance(
-    State(state): State<MockDB>,
+    State(state): State<PostgresDB>,
     Query(params): Query<BalanceQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let id = params.account_id;
     if let Some(_id) = id {
-        let res = state.balance(_id.as_str()).await;
+        let res = state.balance(_id.as_str());
         match res {
             Ok(balance) => Ok(CustomResponse {
                 status: StatusCode::OK,
