@@ -4,7 +4,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use serde::Deserialize;
 
 use crate::{
-    database::MockDB,
+    database::PostgresDB,
     error_handling::{empty_string_as_none, AppError, CustomResponse},
     responses::{DepositResponse, Origin, Response, TransferResponse, WithdrawResponse},
 };
@@ -18,14 +18,14 @@ pub struct EventParams {
     amount: Option<f32>,
 }
 
-pub async fn reset(State(mut state): State<MockDB>) -> impl IntoResponse {
-    state.reset().await;
+pub async fn reset(State(state): State<PostgresDB>) -> impl IntoResponse {
+    let _ = state.reset();
 
     (StatusCode::OK, "OK")
 }
 
 pub async fn event(
-    State(mut state): State<MockDB>,
+    State(state): State<PostgresDB>,
     Json(payload): Json<EventParams>,
 ) -> impl IntoResponse {
     let _type = payload.r#type;
@@ -35,9 +35,9 @@ pub async fn event(
     if let Some(t) = _type {
         match t.as_str() {
             "deposit" => {
-                let balance = state.deposit(destination.as_str(), amount).await;
+                let balance = state.deposit(destination.as_str(), amount).unwrap();
                 let deposit = Origin {
-                    id: origin,
+                    id: destination,
                     balance,
                 };
 
@@ -51,7 +51,7 @@ pub async fn event(
                 });
             }
             "withdraw" => {
-                let result = state.withdraw(origin.as_str(), amount).await;
+                let result = state.withdraw(origin.as_str(), amount);
                 if let Ok(balance) = result {
                     let origin = Origin {
                         id: origin,
@@ -72,17 +72,15 @@ pub async fn event(
                 }
             }
             "transfer" => {
-                let result = state
-                    .transfer(origin.as_str(), destination.as_str(), amount)
-                    .await;
+                let result = state.transfer(origin.as_str(), destination.as_str(), amount);
 
                 if result.is_ok() {
-                    let origin_balance = state.balance(origin.as_str()).await.unwrap();
+                    let origin_balance = state.balance(origin.as_str()).unwrap();
                     let origin = Origin {
                         id: origin.to_string(),
                         balance: origin_balance,
                     };
-                    let destination_balance = state.balance(destination.as_str()).await.unwrap();
+                    let destination_balance = state.balance(destination.as_str()).unwrap();
                     let destination = Origin {
                         id: destination.to_string(),
                         balance: destination_balance,

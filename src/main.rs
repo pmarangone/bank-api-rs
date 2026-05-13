@@ -17,11 +17,12 @@ mod event;
 mod responses;
 
 use balance::balance;
-use database::MockDB;
+use database::PostgresDB;
 use event::{event, reset};
 
 #[tokio::main]
 async fn main() {
+    dotenvy::dotenv().ok();
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -30,14 +31,14 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let balances: Arc<Mutex<HashMap<String, f32>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mock = MockDB { balances };
+    let pool = database::establish_connection_pool();
+    let db = PostgresDB::new(pool);
 
     let app = Router::new()
         .route("/balance", get(balance))
         .route("/reset", post(reset))
         .route("/event", post(event))
-        .with_state(mock)
+        .with_state(db)
         .layer(TraceLayer::new_for_http().on_body_chunk(
             |chunk: &Bytes, _latency: Duration, _span: &Span| {
                 tracing::debug!("streaming {} bytes", chunk.len());

@@ -1,0 +1,4 @@
+CREATE TABLE balances (
+    id VARCHAR PRIMARY KEY NOT NULL,
+    balance FLOAT NOT NULL
+);
